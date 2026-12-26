@@ -3,6 +3,9 @@ package notifier
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -148,6 +151,97 @@ func (t *TelegramNotifier) SendPhoto(chatID int64, photoPath string, caption str
 	return nil
 }
 
+func connectorEventType(evtType event.EventType) string {
+	switch evtType {
+	case event.LoginFailure:
+		return "workstation.login_failed"
+	case event.LoginSuccess:
+		return "workstation.login_success"
+	case event.Unlock:
+		return "workstation.unlock"
+	case event.RemoteLogin:
+		return "workstation.remote_login"
+	case event.USBInsert:
+		return "workstation.usb_insert"
+	case event.Heartbeat:
+		return "workstation.heartbeat"
+	default:
+		return "workstation." + strings.ToLower(string(evtType))
+	}
+}
+
+// forwardToConnector sends the event through device-signed POST to the
+// connector. The connector is the single authoritative Telegram channel.
+func (t *TelegramNotifier) forwardToConnector(evt event.SecurityEvent) error {
+	if strings.TrimSpace(t.cfg.ConnectorURL) == "" {
+		return fmt.Errorf("connector_url not configured")
+	}
+	devicesPath := strings.TrimSpace(t.cfg.ConnectorDevicesPath)
+	if devicesPath == "" {
+		return fmt.Errorf("connector_devices_path not configured")
+	}
+	rawDevices, err := os.ReadFile(devicesPath)
+	if err != nil {
+		return fmt.Errorf("read mesh devices: %w", err)
+	}
+	var devices map[string]string
+	if err := json.Unmarshal(rawDevices, &devices); err != nil {
+		return fmt.Errorf("parse mesh devices: %w", err)
+	}
+	deviceID := "workstation"
+	secret := devices[deviceID]
+	if secret == "" {
+		return fmt.Errorf("no device secret for %s", deviceID)
+	}
+	payload := map[string]interface{}{
+		"username":  evt.Username,
+		"source_ip": evt.SourceIP,
+		"details":   evt.Details,
+		"hostname":  evt.Hostname,
+		"device_id": evt.DeviceID,
+	}
+	if evt.ImagePath != "" {
+		if img, err := os.ReadFile(evt.ImagePath); err == nil && len(img) > 0 {
+			payload["jpeg_b64"] = base64.StdEncoding.EncodeToString(img)
+		}
+	}
+	envelope := map[string]interface{}{
+		"schema_version": 1,
+		"event_id":       "lapdog-" + evt.ID,
+		"event_type":     connectorEventType(evt.EventType),
+		"source_device":  deviceID,
+		"timestamp":      float64(evt.Timestamp.UnixNano()) / 1e9,
+		"severity":       strings.ToLower(string(evt.Severity)),
+		"payload":        payload,
+	}
+	body, err := json.Marshal(envelope)
+	if err != nil {
+		return err
+	}
+	ts := time.Now().Unix()
+	sum := sha256.Sum256(body)
+	mac := hmac.New(sha256.New, []byte(secret))
+	fmt.Fprintf(mac, "%s\n%d\n%x", deviceID, ts, sum)
+	req, err := http.NewRequest("POST", strings.TrimRight(t.cfg.ConnectorURL, "/")+"/api/events/ingest", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Device-Id", deviceID)
+	req.Header.Set("X-Device-Timestamp", strconv.FormatInt(ts, 10))
+	req.Header.Set("X-Device-Signature", fmt.Sprintf("%x", mac.Sum(nil)))
+	resp, err := t.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("connector ingest error (status %d): %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return nil
+}
+
 // StartQueueDispatcher runs the offline-first retry loop to send queued alerts
 func (t *TelegramNotifier) StartQueueDispatcher(ctx context.Context) {
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -168,6 +262,29 @@ func (t *TelegramNotifier) StartQueueDispatcher(ctx context.Context) {
 			evt, err := t.store.Dequeue()
 			if err != nil || evt == nil {
 				continue
+			}
+
+			// When a connector is configured, forward through the authoritative
+			// Telegram channel so the connector aggregates evidence.
+			if strings.TrimSpace(t.cfg.ConnectorURL) != "" {
+				if fwdErr := t.forwardToConnector(*evt); fwdErr == nil {
+					log.Printf("[Notifier] Event %s forwarded to connector", evt.EventType)
+					_ = t.store.RecordSent(*evt)
+					if evt.ImagePath != "" {
+						_ = os.Remove(evt.ImagePath)
+					}
+					backoff = 1 * time.Second
+					continue
+				} else {
+					log.Printf("[Notifier] Connector forward failed (will retry, no duplicate Telegram send): %v", fwdErr)
+					_ = t.store.Enqueue(*evt)
+					time.Sleep(backoff)
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+					continue
+				}
 			}
 
 			if t.cfg.TelegramBotToken == "" || t.cfg.TelegramChatID == 0 {

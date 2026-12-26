@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,15 +12,18 @@ import (
 	"lap-dog/pkg/config"
 	"lap-dog/pkg/event"
 	"lap-dog/pkg/storage"
+	"lap-dog/pkg/trust"
 )
 
 type Engine struct {
-	cfg          *config.Config
-	store        *storage.Storage
-	recentFails  []time.Time
-	rateWindow   []time.Time
-	mu           sync.Mutex
-	capturer     capture.Capturer
+	cfg           *config.Config
+	store         *storage.Storage
+	recentFails   []time.Time
+	rateWindow    []time.Time
+	recentTrusted []trust.RecentLogin
+	mu            sync.Mutex
+	capturer      capture.Capturer
+	trust         *trust.Matcher
 }
 
 func NewEngine(cfg *config.Config, store *storage.Storage) *Engine {
@@ -27,13 +31,40 @@ func NewEngine(cfg *config.Config, store *storage.Storage) *Engine {
 	if cfg != nil {
 		capDev = capture.NewWebcamCapturer(cfg.WebcamCaptureDir, cfg.WebcamCaptureEnabled)
 	}
-	return &Engine{
-		cfg:         cfg,
-		store:       store,
-		recentFails: make([]time.Time, 0),
-		rateWindow:  make([]time.Time, 0),
-		capturer:    capDev,
+	var trustedRules []config.TrustedLogin
+	var trustWindow time.Duration
+	if cfg != nil {
+		trustedRules = cfg.TrustedLogins
+		trustWindow = cfg.TrustWindow()
 	}
+
+	return &Engine{
+		cfg:           cfg,
+		store:         store,
+		recentFails:   make([]time.Time, 0),
+		rateWindow:    make([]time.Time, 0),
+		recentTrusted: make([]trust.RecentLogin, 0),
+		capturer:      capDev,
+		trust:         trust.New(trustedRules, trustWindow),
+	}
+}
+
+// noteTrusted remembers a trusted remote login so its PAM session can be
+// matched too. Caller must hold e.mu.
+func (e *Engine) noteTrusted(evt event.SecurityEvent, ruleName string) {
+	if evt.EventType != event.RemoteLogin && !strings.EqualFold(evt.Source, "ssh") {
+		return
+	}
+
+	now := time.Now()
+	cutoff := now.Add(-1 * time.Minute)
+	kept := make([]trust.RecentLogin, 0, len(e.recentTrusted)+1)
+	for _, r := range e.recentTrusted {
+		if r.At.After(cutoff) {
+			kept = append(kept, r)
+		}
+	}
+	e.recentTrusted = append(kept, trust.RecentLogin{User: evt.Username, Rule: ruleName, At: now})
 }
 
 // SetCapturer allows injecting a custom or mock capturer (useful for tests)
@@ -47,6 +78,23 @@ func (e *Engine) ProcessEvent(evt event.SecurityEvent) (bool, string) {
 	e.mu.Lock()
 
 	awayMode := e.store.GetAwayMode()
+
+	// 0. Trusted source check: the owner's own tools (lap-deck, the
+	// antigravity-telegram-connector, peer laptops) must not alert.
+	if name, ok := e.trust.MatchEvent(&evt); ok {
+		e.noteTrusted(evt, name)
+		e.mu.Unlock()
+		if evt.SourceIP != "" {
+			return false, fmt.Sprintf("trusted source '%s' (%s), suppressed", name, evt.SourceIP)
+		}
+		return false, fmt.Sprintf("trusted source '%s', suppressed", name)
+	}
+	// PAM / systemd-logind lines carry no IP or key: trust them when they are
+	// the session of a trusted SSH login that just happened.
+	if name, ok := e.trust.MatchFollowOn(&evt, e.recentTrusted); ok {
+		e.mu.Unlock()
+		return false, fmt.Sprintf("trusted follow-on session from '%s', suppressed", name)
+	}
 
 	// 1. Deduplication check
 	fp := evt.Fingerprint()
@@ -98,9 +146,19 @@ func (e *Engine) ProcessEvent(evt event.SecurityEvent) (bool, string) {
 			alertReason = "Remote login detected while away"
 
 		case event.USBInsert:
-			evt.Severity = event.SeverityHigh
-			shouldAlert = true
-			alertReason = "USB insertion detected while away"
+			if evt.IsKnownUSB {
+				evt.Severity = event.SeverityMedium
+				shouldAlert = true
+				if evt.DeviceName != "" {
+					alertReason = fmt.Sprintf("Known USB device '%s' connected while away", evt.DeviceName)
+				} else {
+					alertReason = "Known USB device connected while away"
+				}
+			} else {
+				evt.Severity = event.SeverityHigh
+				shouldAlert = true
+				alertReason = "USB insertion detected while away"
+			}
 
 		case event.LoginFailure:
 			// Track failure window for escalation

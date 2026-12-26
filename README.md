@@ -84,6 +84,11 @@ lapdog test
   - **Away Mode Toggle**: Suppresses non-critical alerts when user is at the machine; fires alerts when Away Mode is ARMED.
   - **Brute Force Escalation**: Automatically escalates multiple failed logins in a short window to `CRITICAL` severity.
   - **Rate Limiting & Deduplication**: Throttles alert bursts and discards duplicate events.
+- **Trusted Logins (quiet for your own tools)**:
+  - Login events from the owner's own tools (lap-deck, the antigravity-telegram-connector, peer laptops) are dropped before any alert is queued.
+  - Rules match on source address / range and on the OpenSSH SHA256 key fingerprint from the `Accepted publickey` log line.
+  - A login makes two log lines (sshd, then the PAM session). The PAM line has no address, so it is matched to the trusted SSH login that came just before it (`trust_correlation_seconds`, default 30).
+  - `lapdog trust` shows the active rules and the fingerprints of the keys on this laptop.
 - **Webcam Snapshot on Failed Authentication**:
   - Captures a temporary webcam photo on failed login attempts and stores it in `~/.lapdog/captures/`.
   - Dispatches as a high-resolution photo with HTML caption via Telegram `sendPhoto`.
@@ -147,6 +152,7 @@ Alternatively, go to **System Settings > Privacy & Security** and click **"Allow
 | `lapdog run` | Starts the security daemon (use `--background` to run silently in background, `--mock` for simulator) |
 | `lapdog away` | Arms Away Mode (alerts enabled for access events) |
 | `lapdog back` | Disarms Away Mode (suppresses non-critical alerts) |
+| `lapdog trust` | Shows trusted login rules and the SSH key fingerprints of this laptop |
 | `lapdog status` | Displays dashboard status, version build metadata, and queue metrics |
 | `lapdog test` | Enqueues and sends a test alert notification |
 | `lapdog simulate` | Injects synthetic test events (`--event LOGIN_FAILURE --user attacker`) |

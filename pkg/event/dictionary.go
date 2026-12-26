@@ -1,6 +1,7 @@
 package event
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -124,6 +125,12 @@ func (e *SecurityEvent) HumanExplanation() string {
 	case RemoteLogin:
 		return "Remote access session connected to this workstation"
 	case USBInsert:
+		if e.IsKnownUSB && e.DeviceName != "" {
+			if e.VendorID != "" && e.ProductID != "" {
+				return fmt.Sprintf("Known authorized device connected: %s (USB %s:%s)", e.DeviceName, e.VendorID, e.ProductID)
+			}
+			return fmt.Sprintf("Known authorized device connected: %s", e.DeviceName)
+		}
 		return "A physical USB device or peripheral was plugged in"
 	case Heartbeat:
 		return "Agent status heartbeat check"

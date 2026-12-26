@@ -83,6 +83,43 @@ func TestLinuxParsing(t *testing.T) {
 	if _, ok := linuxDet.parseJournalEntry(&cronEntry); ok {
 		t.Errorf("expected cron session to be ignored, but it was parsed as an event")
 	}
+
+	// Test USB insertion detection with known devices
+	cfg.KnownUSBDevices = []config.KnownUSBDevice{
+		{
+			Name:      "Mochi's Pixel 7a",
+			VendorID:  "18d1",
+			ProductID: "4ee2",
+			Action:    "allow",
+		},
+		{
+			Name:      "Ignored USB Key",
+			VendorID:  "abcd",
+			ProductID: "1234",
+			Action:    "ignore",
+		},
+	}
+	linuxDetWithKnown := NewLinuxDetector(cfg)
+
+	// Known device allowed
+	usbEntry := JournalEntry{
+		Message: "usb 3-2: New USB device found, idVendor=18d1, idProduct=4ee2, bcdDevice= 5.10",
+	}
+	usbEvt, ok := linuxDetWithKnown.parseJournalEntry(&usbEntry)
+	if !ok {
+		t.Fatalf("expected known USB device to be parsed")
+	}
+	if !usbEvt.IsKnownUSB || usbEvt.DeviceName != "Mochi's Pixel 7a" {
+		t.Errorf("expected known USB 'Mochi's Pixel 7a', got known=%v, name=%s", usbEvt.IsKnownUSB, usbEvt.DeviceName)
+	}
+
+	// Ignored device
+	usbIgnoredEntry := JournalEntry{
+		Message: "usb 1-1: New USB device found, idVendor=abcd, idProduct=1234, bcdDevice= 1.00",
+	}
+	if _, ok := linuxDetWithKnown.parseJournalEntry(&usbIgnoredEntry); ok {
+		t.Errorf("expected ignored USB device to be dropped")
+	}
 }
 
 func TestWindowsParsing(t *testing.T) {

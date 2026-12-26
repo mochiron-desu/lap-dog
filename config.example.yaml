@@ -28,3 +28,40 @@ mock_mode: false
 # lap-dog gracefully falls back and informs you of the exact reason on Telegram.
 webcam_capture_enabled: false
 webcam_capture_dir: "~/.lapdog/captures"
+
+# Trusted Logins (stay quiet for these, no alert at all)
+#
+# Use this for your own tools that connect to this laptop, such as lap-deck and
+# the antigravity-telegram-connector. Both connect over the tailnet, which uses
+# the 100.64.0.0/10 address range.
+#
+# A rule matches when every criterion it sets matches:
+#   users               - login user (leave out = any user)
+#   source_ips          - exact source address
+#   source_cidrs        - source address range
+#   ssh_key_fingerprints - OpenSSH SHA256 key from "Accepted publickey" log lines
+#
+# Run `lapdog trust` to see the current rules and the SHA256 fingerprints of
+# the keys on this laptop. Add a fingerprint to a rule when you want to trust
+# one key only, instead of the whole tailnet.
+#
+trusted_logins:
+  - name: "lap-deck"
+    source_cidrs: ["100.64.0.0/10"]
+  - name: "antigravity-telegram-connector"
+    source_cidrs: ["100.64.0.0/10"]
+  # - name: "peer-laptop"
+  #   users: ["surajwork"]
+  #   ssh_key_fingerprints: ["SHA256:kygWH4zAw34UoTO+dRd5XzfdQ4qy6AKTwi+uag3zbvw"]
+
+# How long a PAM / systemd-logind session may trail the trusted SSH login it
+# belongs to. Login creates two log lines; both are suppressed.
+trust_correlation_seconds: 30
+
+# Known / Authorized USB Devices (prevents unknown device alerts)
+# action can be "allow" (label cleanly as known device) or "ignore" (suppress alert entirely)
+known_usb_devices:
+  - name: "Google Pixel 7a"
+    vendor_id: "18d1"
+    product_id: "4ee2"
+    action: "allow"
