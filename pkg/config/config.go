@@ -25,8 +25,38 @@ type Config struct {
 	FailedLoginWindowSec int           `yaml:"failed_login_window_seconds" json:"failed_login_window_seconds"`
 	RateLimitPerMin      int           `yaml:"rate_limit_per_min" json:"rate_limit_per_min"`
 	MockMode             bool          `yaml:"mock_mode" json:"mock_mode"`
-	WebcamCaptureEnabled bool          `yaml:"webcam_capture_enabled" json:"webcam_capture_enabled"`
-	WebcamCaptureDir     string        `yaml:"webcam_capture_dir" json:"webcam_capture_dir"`
+	WebcamCaptureEnabled bool             `yaml:"webcam_capture_enabled" json:"webcam_capture_enabled"`
+		WebcamCaptureDir     string        `yaml:"webcam_capture_dir" json:"webcam_capture_dir"`
+	ConnectorURL         string        `yaml:"connector_url" json:"connector_url"`
+	ConnectorDevicesPath string        `yaml:"connector_devices_path" json:"connector_devices_path"`
+	KnownUSBDevices      []KnownUSBDevice `yaml:"known_usb_devices,omitempty" json:"known_usb_devices,omitempty"`
+	TrustedLogins        []TrustedLogin  `yaml:"trusted_logins,omitempty" json:"trusted_logins,omitempty"`
+	TrustCorrelationSec  int             `yaml:"trust_correlation_seconds" json:"trust_correlation_seconds"`
+}
+
+// TrustedLogin describes a source whose logins are known to be the owner's own
+// tools (lap-deck, the antigravity-telegram-connector, peer laptops) and must not
+// raise an alert.
+//
+// A rule matches a direct login when every criterion it sets matches:
+//   - users: the login user must be in this list (empty = any user)
+//   - source_ips / source_cidrs: the source IP must match (empty = any IP)
+//   - ssh_key_fingerprints: the SSH public key must match (empty = any key)
+//
+type TrustedLogin struct {
+	Name               string   `yaml:"name" json:"name"`
+	Users              []string `yaml:"users,omitempty" json:"users,omitempty"`
+	SourceIPs          []string `yaml:"source_ips,omitempty" json:"source_ips,omitempty"`
+	SourceCIDRs        []string `yaml:"source_cidrs,omitempty" json:"source_cidrs,omitempty"`
+	SSHKeyFingerprints []string `yaml:"ssh_key_fingerprints,omitempty" json:"ssh_key_fingerprints,omitempty"`
+}
+
+// KnownUSBDevice represents a whitelisted or identified USB accessory
+type KnownUSBDevice struct {
+	Name      string `yaml:"name" json:"name"`
+	VendorID  string `yaml:"vendor_id" json:"vendor_id"`
+	ProductID string `yaml:"product_id" json:"product_id"`
+	Action    string `yaml:"action,omitempty" json:"action,omitempty"` // "allow" (default) or "ignore"
 }
 
 func DefaultConfig() *Config {
@@ -56,6 +86,23 @@ func DefaultConfig() *Config {
 		MockMode:             false,
 		WebcamCaptureEnabled: false,
 		WebcamCaptureDir:     defaultCaptures,
+		ConnectorURL:         strings.TrimSpace(os.Getenv("LAPDOG_CONNECTOR_URL")),
+		ConnectorDevicesPath: strings.TrimSpace(os.Getenv("LAPDOG_CONNECTOR_DEVICES_PATH")),
+		TrustCorrelationSec:  30,
+		// lap-deck and the antigravity-telegram-connector both reach this laptop
+		// over the tailnet (CGNAT range 100.64.0.0/10), so their SSH logins are
+		// trusted by default. Add ssh_key_fingerprints to tighten a rule, or
+		// remove these rules to get every alert again.
+		TrustedLogins: []TrustedLogin{
+			{
+				Name:        "lap-deck",
+				SourceCIDRs: []string{"100.64.0.0/10"},
+			},
+			{
+				Name:        "antigravity-telegram-connector",
+				SourceCIDRs: []string{"100.64.0.0/10"},
+			},
+		},
 	}
 }
 
@@ -126,6 +173,15 @@ func (c *Config) FailedLoginWindow() time.Duration {
 		return 2 * time.Minute
 	}
 	return time.Duration(c.FailedLoginWindowSec) * time.Second
+}
+
+// TrustWindow is how long a PAM / systemd-logind session may trail the trusted
+// SSH login it belongs to.
+func (c *Config) TrustWindow() time.Duration {
+	if c.TrustCorrelationSec <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(c.TrustCorrelationSec) * time.Second
 }
 
 func (c *Config) PollInterval() time.Duration {

@@ -43,6 +43,13 @@ type SecurityEvent struct {
 	Details      string    `json:"details,omitempty" yaml:"details,omitempty"`
 	ImagePath    string    `json:"image_path,omitempty" yaml:"image_path,omitempty"`
 	WebcamStatus string    `json:"webcam_status,omitempty" yaml:"webcam_status,omitempty"`
+	DeviceName   string    `json:"device_name,omitempty" yaml:"device_name,omitempty"`
+	VendorID     string    `json:"vendor_id,omitempty" yaml:"vendor_id,omitempty"`
+	ProductID    string    `json:"product_id,omitempty" yaml:"product_id,omitempty"`
+	IsKnownUSB   bool      `json:"is_known_usb,omitempty" yaml:"is_known_usb,omitempty"`
+	// SSHKeyFingerprint is the OpenSSH SHA256 fingerprint from an
+	// "Accepted publickey" log line. It identifies the key that logged in.
+	SSHKeyFingerprint string `json:"ssh_key_fingerprint,omitempty" yaml:"ssh_key_fingerprint,omitempty"`
 }
 
 // Fingerprint generates a deterministic hash to identify duplicate events in a short window
@@ -83,7 +90,11 @@ func (e *SecurityEvent) FormatTelegramHTML() string {
 	case RemoteLogin:
 		title = "<b>REMOTE ACCESS DETECTED</b>"
 	case USBInsert:
-		title = "<b>USB DEVICE INSERTED</b>"
+		if e.IsKnownUSB && e.DeviceName != "" {
+			title = fmt.Sprintf("<b>KNOWN USB DEVICE CONNECTED (%s)</b>", escapeHTML(strings.ToUpper(e.DeviceName)))
+		} else {
+			title = "<b>USB DEVICE INSERTED</b>"
+		}
 	default:
 		title = fmt.Sprintf("<b>SECURITY EVENT: %s</b>", e.EventType)
 	}

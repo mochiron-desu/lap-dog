@@ -24,6 +24,7 @@ import (
 	"lap-dog/pkg/notifier"
 	"lap-dog/pkg/service"
 	"lap-dog/pkg/storage"
+	"lap-dog/pkg/trust"
 	"lap-dog/pkg/updater"
 )
 
@@ -112,6 +113,13 @@ func main() {
 
 		simulateEvent(*cfgPath, *evtType, *username, *sourceIP)
 
+	case "trust":
+		trustCmd := flag.NewFlagSet("trust", flag.ExitOnError)
+		cfgPath := trustCmd.String("config", defaultCfgPath, "Path to configuration file")
+		_ = trustCmd.Parse(os.Args[2:])
+
+		showTrust(*cfgPath)
+
 	case "service":
 		if len(os.Args) < 3 {
 			fmt.Println("Usage: lapdog service [install|uninstall]")
@@ -169,6 +177,7 @@ Usage:
   lapdog status [--config config.yaml]       Display agent status and queue metrics
   lapdog test [--config config.yaml]         Send a test Telegram alert
   lapdog simulate [--event TYPE] [--user ...] Inject a synthetic security event for testing
+  lapdog trust [--config config.yaml]        Show trusted login rules and local SSH key fingerprints
   lapdog update                              Check for updates & show platform upgrade instructions
   lapdog service [install|uninstall]         Manage system daemon service
   lapdog uninstall [--purge] [--force]       Uninstall lap-dog and remove service/binary
@@ -229,7 +238,9 @@ func runAgent(cfg *config.Config) {
 	// 3. Start engine processing loop
 	go eng.Run(ctx, eventChan)
 
-	// 4. Start Telegram notifier dispatch, command poller & background update checker
+	// 4. Start Telegram notifier dispatch, command poller & background update checker.
+	// lap-dog uses its own dedicated security bot token, separate from the
+	// Antigravity AI connector bot.
 	go notif.StartQueueDispatcher(ctx)
 	go notif.StartCommandPoller(ctx)
 	go notif.StartPeriodicUpdateChecker(ctx)
@@ -306,6 +317,58 @@ func showStatus(cfgPath string) {
 		fmt.Printf("Telegram Bot:   NOT CONFIGURED (Run 'lapdog setup' or edit %s)\n", cfgPath)
 	}
 	fmt.Println()
+}
+
+func showTrust(cfgPath string) {
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		log.Fatalf("Error loading config: %v", err)
+	}
+
+	fmt.Printf("\n--- Trusted logins (no alert for these) ---\n")
+	fmt.Printf("Config file:     %s\n", cfgPath)
+	fmt.Printf("Correlation:     %v (PAM session may trail a trusted SSH login)\n\n", cfg.TrustWindow())
+
+	if len(cfg.TrustedLogins) == 0 {
+		fmt.Println("No trusted logins configured. Every login alerts.")
+	} else {
+		for _, rule := range cfg.TrustedLogins {
+			fmt.Printf("• %s\n", rule.Name)
+			if len(rule.Users) > 0 {
+				fmt.Printf("    users:     %s\n", strings.Join(rule.Users, ", "))
+			}
+			if len(rule.SourceIPs) > 0 {
+				fmt.Printf("    source ip: %s\n", strings.Join(rule.SourceIPs, ", "))
+			}
+			if len(rule.SourceCIDRs) > 0 {
+				fmt.Printf("    cidrs:     %s\n", strings.Join(rule.SourceCIDRs, ", "))
+			}
+			if len(rule.SSHKeyFingerprints) > 0 {
+				fmt.Printf("    ssh keys:  %s\n", strings.Join(rule.SSHKeyFingerprints, ", "))
+			}
+		}
+	}
+
+	keys := trust.LocalKeyFingerprints()
+	if len(keys) == 0 {
+		fmt.Println("\nNo SSH public keys found in ~/.ssh (authorized_keys or *.pub).")
+		return
+	}
+
+	fmt.Println("\n--- SSH keys on this laptop (known to be mine) ---")
+	for _, k := range keys {
+		comment := ""
+		if k.Comment != "" {
+			comment = " (" + k.Comment + ")"
+		}
+		fmt.Printf("• %s  %s%s\n", k.Fingerprint, k.Path, comment)
+	}
+
+	fmt.Println("\nAdd one to a trusted rule to require that key, for example:")
+	fmt.Println(`trusted_logins:
+  - name: "lap-deck"
+    source_cidrs: ["100.64.0.0/10"]
+    ssh_key_fingerprints: ["` + keys[0].Fingerprint + `"]`)
 }
 
 func sendTestAlert(cfgPath string) {

@@ -117,8 +117,10 @@ func (l *LinuxDetector) parseJournalEntry(entry *JournalEntry) (event.SecurityEv
 		reLogindSession = regexp.MustCompile(`New session \S+ of user (\S+)\.`)
 		rePAMSession    = regexp.MustCompile(`pam_unix\(\S+:session\): session opened for user (\S+)`)
 		reUnlock        = regexp.MustCompile(`(?i)(screen unlocked|session unlocked|unlocked screen|unlocked|is now unlocked)`)
-		reUSB           = regexp.MustCompile(`New USB device found, idVendor=\S+`)
+		reUSB           = regexp.MustCompile(`New USB device found, idVendor=([0-9a-fA-F]+),\s*idProduct=([0-9a-fA-F]+)`)
+		reUSBGeneric    = regexp.MustCompile(`New USB device found, idVendor=\S+`)
 		reAuditAuth     = regexp.MustCompile(`type=USER_AUTH.*acct="([^"]+)".*res=(success|failed)`)
+		reSSHKeyFP      = regexp.MustCompile(`(SHA256:[A-Za-z0-9+/=]+)`)
 	)
 
 	// 1. SSH Failure
@@ -140,6 +142,10 @@ func (l *LinuxDetector) parseJournalEntry(entry *JournalEntry) (event.SecurityEv
 		baseEvt.Source = "SSH"
 		baseEvt.Severity = event.SeverityHigh
 		baseEvt.Details = msg
+		// "Accepted publickey for u from IP port N ssh2: ED25519 SHA256:..."
+		if fp := reSSHKeyFP.FindStringSubmatch(msg); len(fp) >= 2 {
+			baseEvt.SSHKeyFingerprint = fp[1]
+		}
 		return baseEvt, true
 	}
 
@@ -226,7 +232,30 @@ func (l *LinuxDetector) parseJournalEntry(entry *JournalEntry) (event.SecurityEv
 	}
 
 	// 7. USB Insertion
-	if reUSB.MatchString(msg) {
+	if matches := reUSB.FindStringSubmatch(msg); len(matches) >= 3 {
+		baseEvt.EventType = event.USBInsert
+		baseEvt.Username = "system"
+		baseEvt.Source = "kernel"
+		baseEvt.Severity = event.SeverityHigh
+		baseEvt.VendorID = strings.ToLower(matches[1])
+		baseEvt.ProductID = strings.ToLower(matches[2])
+		baseEvt.Details = msg
+
+		// Check against known USB devices
+		if l.cfg != nil {
+			for _, dev := range l.cfg.KnownUSBDevices {
+				if strings.EqualFold(dev.VendorID, baseEvt.VendorID) && strings.EqualFold(dev.ProductID, baseEvt.ProductID) {
+					baseEvt.IsKnownUSB = true
+					baseEvt.DeviceName = dev.Name
+					if strings.EqualFold(dev.Action, "ignore") {
+						return event.SecurityEvent{}, false
+					}
+					break
+				}
+			}
+		}
+		return baseEvt, true
+	} else if reUSBGeneric.MatchString(msg) {
 		baseEvt.EventType = event.USBInsert
 		baseEvt.Username = "system"
 		baseEvt.Source = "kernel"
